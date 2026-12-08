@@ -49,21 +49,46 @@
       }
     }
 
+    // 正規化 Firebase 陣列（Firebase RTDB 會自動移除空陣列或把稀疏陣列轉為物件）
+    normalizeList(val) {
+      if (Array.isArray(val)) return val.filter(Boolean);
+      if (val && typeof val === 'object') return Object.values(val).filter(Boolean);
+      return [];
+    }
+
+    // 正規化房間狀態物件
+    normalizeState(raw) {
+      if (!raw || typeof raw !== 'object') return null;
+      return {
+        ...raw,
+        currentSong: raw.currentSong || null,
+        queue: this.normalizeList(raw.queue),
+        pendingApproval: this.normalizeList(raw.pendingApproval),
+        history: this.normalizeList(raw.history),
+        settings: raw.settings || {},
+        updatedAt: raw.updatedAt || 0
+      };
+    }
+
     // 儲存大螢幕完整狀態至雲端（持久化）
     saveRoomState(state) {
       if (!this.isReady || !this.db) return Promise.resolve(false);
       try {
         const cleanState = {
+          hostId: state.hostId || null,
           currentSong: state.currentSong || null,
-          queue: state.queue || [],
-          pendingApproval: state.pendingApproval || [],
+          queue: this.normalizeList(state.queue),
+          pendingApproval: this.normalizeList(state.pendingApproval),
+          history: this.normalizeList(state.history).slice(-20),
           settings: state.settings || {},
-          updatedAt: Date.now()
+          updatedAt: state.updatedAt || Date.now()
         };
-        return this.db.ref(`rooms/${this.room}/state`).set(cleanState).catch(err => {
-          console.warn('[FirebaseSync] 儲存狀態受限 (請確認 Firebase 規則):', err.message);
-          return false;
-        });
+        return this.db.ref(`rooms/${this.room}/state`).set(cleanState)
+          .then(() => true)
+          .catch(err => {
+            console.warn('[FirebaseSync] 儲存狀態受限 (請確認 Firebase 規則):', err.message);
+            return false;
+          });
       } catch (e) {
         return Promise.resolve(false);
       }
@@ -75,8 +100,8 @@
       try {
         const stateRef = this.db.ref(`rooms/${this.room}/state`);
         stateRef.on('value', (snapshot) => {
-          const val = snapshot.val();
-          if (val && callback) callback(val);
+          const normalized = this.normalizeState(snapshot.val());
+          if (normalized && callback) callback(normalized);
         }, (err) => {
           console.warn('[FirebaseSync] 監聽狀態受限:', err.message);
         });
@@ -87,7 +112,7 @@
     loadRoomStateOnce() {
       if (!this.isReady || !this.db) return Promise.resolve(null);
       return this.db.ref(`rooms/${this.room}/state`).once('value')
-        .then(snap => snap.val())
+        .then(snap => this.normalizeState(snap.val()))
         .catch(err => {
           console.warn('[FirebaseSync] 讀取狀態受限:', err.message);
           return null;
@@ -174,13 +199,25 @@
           const key = snapshot.key;
           if (req && handler) {
             handler(req, () => {
-              // 處理完成後刪除該筆暫存點歌
-              ref.child(key).remove().catch(() => {});
+              // 處理完成並持久化後再刪除該筆暫存點歌
+              return ref.child(key).remove().catch(() => {});
             });
           }
         }, (err) => {
           console.warn('[FirebaseSync] 監聽暫存點播受限:', err.message);
         });
+      } catch (e) {}
+    }
+
+    // 學生端監聽尚未被大螢幕匯入的雲端暫存點播清單
+    watchPendingList(callback) {
+      if (!this.isReady || !this.db) return;
+      try {
+        const ref = this.db.ref(`rooms/${this.room}/pending_requests`);
+        ref.on('value', (snapshot) => {
+          const list = this.normalizeList(snapshot.val());
+          if (callback) callback(list);
+        }, () => {});
       } catch (e) {}
     }
 

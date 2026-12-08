@@ -208,10 +208,14 @@
       });
     }
 
-    // 歷史本地點歌紀錄
+    // 歷史本地點歌紀錄與雙核心同步狀態
     let myHistory = JSON.parse(localStorage.getItem('jukebox_my_history') || '[]');
     let currentQueue = [];
     let currentNowPlaying = null;
+    let pendingApprovalSongs = [];
+    let pendingCloudSongs = [];
+    let recentRoomHistory = [];
+    let lastSyncedUpdatedAt = 0;
 
     // DOM 元素
     const connPill = document.getElementById('conn-pill');
@@ -348,7 +352,9 @@
       const songThumb = (previewThumb && previewThumb.src && !previewThumb.src.endsWith('/'))
         ? previewThumb.src : `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
 
-      sync.sendRequest('request_song', {
+      const clientSongId = 'song_' + Date.now() + '_' + Math.random().toString(36).substr(2, 5);
+      const requestPayload = {
+        id: clientSongId,
         seat,
         nickname,
         url,
@@ -356,10 +362,37 @@
         title: songTitle,
         author: songAuthor,
         thumbnail: songThumb
-      }, (res) => {
-        resetBtn();
+      };
 
+      const pushToFirebaseFallback = () => {
+        const offlineSong = {
+          ...requestPayload,
+          title: songTitle || `點播歌曲 (${videoId})`,
+          author: songAuthor || 'YouTube 頻道',
+          clientId: myClientId,
+          requester: (seat ? `座號 ${seat}` : (nickname || '匿名同學')).trim()
+        };
+        fb.pushOfflineRequest(offlineSong).then(ok => {
+          resetBtn();
+          if (ok) {
+            showToast('✅ 已透過雲端備援暫存點歌！大螢幕連線後自動排入清單～', 'success');
+            inputUrl.value = '';
+            inputNote.value = '';
+            previewCard.classList.add('hidden');
+            myHistory.unshift(offlineSong);
+            if (myHistory.length > 20) myHistory.pop();
+            localStorage.setItem('jukebox_my_history', JSON.stringify(myHistory));
+            renderMySongs();
+            switchTab('queue');
+          } else {
+            showToast('雲端連線失敗，請檢查網路狀態後再試一次', 'error');
+          }
+        });
+      };
+
+      sync.sendRequest('request_song', requestPayload, (res) => {
         if (res.success) {
+          resetBtn();
           showToast(res.message, 'success');
           inputUrl.value = '';
           inputNote.value = '';
@@ -374,36 +407,15 @@
 
           switchTab('queue');
         } else {
-          // 若大螢幕未開啟且具備 Firebase 雲端支援，自動暫存至雲端非同步佇列
-          if (fb && fb.isReady && res.message && res.message.includes('大螢幕尚未接收到')) {
-            const offlineSong = {
-              id: 'song_' + Date.now() + '_' + Math.random().toString(36).substr(2, 5),
-              videoId,
-              url,
-              seat,
-              nickname,
-              note,
-              title: songTitle || `點播歌曲 (${videoId})`,
-              author: songAuthor || 'YouTube 頻道',
-              thumbnail: songThumb,
-              clientId: myClientId,
-              requester: (seat ? `座號 ${seat}` : (nickname || '匿名同學')).trim()
-            };
-            fb.pushOfflineRequest(offlineSong).then(ok => {
-              if (ok) {
-                showToast('✅ 大螢幕暫未開機，點歌已存入雲端！開機時將自動加入排隊～', 'success');
-                inputUrl.value = '';
-                inputNote.value = '';
-                previewCard.classList.add('hidden');
-                myHistory.unshift(offlineSong);
-                localStorage.setItem('jukebox_my_history', JSON.stringify(myHistory));
-                renderMySongs();
-                switchTab('my');
-              } else {
-                showToast(res.message, 'error');
-              }
-            });
+          // 無論是大螢幕未開機（逾時）或學校網路阻擋 MQTT 連線，皆自動降級走 Firebase 雲端暫存點歌
+          const canFallback = fb && fb.isReady && res.message && (
+            res.message.includes('大螢幕尚未接收到') ||
+            res.message.includes('重新連線雲端')
+          );
+          if (canFallback) {
+            pushToFirebaseFallback();
           } else {
+            resetBtn();
             showToast(res.message, 'error');
           }
         }
@@ -438,9 +450,13 @@
 
     // 渲染排隊清單
     function renderQueue() {
-      tabQueueCount.textContent = currentQueue.length;
+      const visiblePendingCloud = pendingCloudSongs.filter(p =>
+        !currentQueue.some(q => q.id === p.id || q.videoId === p.videoId) &&
+        !(currentNowPlaying && (currentNowPlaying.id === p.id || currentNowPlaying.videoId === p.videoId))
+      );
+      tabQueueCount.textContent = currentQueue.length + visiblePendingCloud.length;
 
-      if (!currentNowPlaying && currentQueue.length === 0) {
+      if (!currentNowPlaying && currentQueue.length === 0 && visiblePendingCloud.length === 0) {
         liveQueueList.innerHTML = `
           <div class="text-center py-12 text-slate-500 text-xs">
             <i class="fa-solid fa-music text-3xl mb-2 text-slate-600 block"></i>
@@ -497,6 +513,21 @@
         }).join('');
       }
 
+      if (visiblePendingCloud.length > 0) {
+        html += `<div class="text-[11px] font-bold text-amber-400 pt-2 flex items-center gap-1.5"><i class="fa-solid fa-cloud-arrow-up"></i> 雲端暫存（等候大螢幕匯入：${visiblePendingCloud.length} 首）：</div>`;
+        html += visiblePendingCloud.map((song) => `
+          <div class="flex items-center gap-3 p-3 rounded-2xl bg-slate-900/60 border border-amber-500/30 shadow">
+            <span class="w-5 text-center text-xs text-amber-400"><i class="fa-solid fa-cloud"></i></span>
+            <img src="${song.thumbnail}" class="w-14 h-10 object-cover rounded-lg border border-slate-800 flex-shrink-0" />
+            <div class="flex-1 min-w-0 pr-1">
+              <h4 class="text-xs font-bold text-white truncate">${song.title}</h4>
+              <div class="text-[10px] text-slate-400 mt-0.5"><span class="text-pink-300 font-medium">👤 ${song.requester || '同學'}</span></div>
+            </div>
+            <span class="text-[10px] bg-amber-500/20 text-amber-300 border border-amber-500/30 px-2 py-0.5 rounded-full font-bold shrink-0">待匯入</span>
+          </div>
+        `).join('');
+      }
+
       liveQueueList.innerHTML = html;
     }
 
@@ -518,12 +549,25 @@
 
       mySongsList.innerHTML = myHistory.map((song) => {
         let statusBadge = '<span class="text-[10px] bg-slate-800 text-slate-400 px-2 py-0.5 rounded-full">已播畢</span>';
-        if (currentNowPlaying && currentNowPlaying.id === song.id) {
+        if (currentNowPlaying && (currentNowPlaying.id === song.id || currentNowPlaying.videoId === song.videoId)) {
           statusBadge = '<span class="text-[10px] bg-pink-500/20 text-pink-400 border border-pink-500/30 px-2 py-0.5 rounded-full font-bold animate-pulse">正在大螢幕播放中</span>';
         } else {
           const qIndex = currentQueue.findIndex(s => s.id === song.id);
           if (qIndex !== -1) {
             statusBadge = `<span class="text-[10px] bg-indigo-500/20 text-indigo-400 border border-indigo-500/30 px-2 py-0.5 rounded-full font-bold">排隊中 (第 ${qIndex + 1} 位)</span>`;
+          } else if (pendingApprovalSongs.some(s => s.id === song.id)) {
+            statusBadge = '<span class="text-[10px] bg-amber-500/20 text-amber-300 border border-amber-500/30 px-2 py-0.5 rounded-full font-bold">等待老師審核中</span>';
+          } else if (pendingCloudSongs.some(s => s.id === song.id)) {
+            statusBadge = '<span class="text-[10px] bg-amber-500/20 text-amber-300 border border-amber-500/30 px-2 py-0.5 rounded-full font-bold">已存雲端·待匯入</span>';
+          } else {
+            const histMatch = recentRoomHistory.find(h => h.id === song.id);
+            if (histMatch && (histMatch.reason === 'removed' || histMatch.reason === 'cleared')) {
+              statusBadge = '<span class="text-[10px] bg-rose-500/20 text-rose-300 border border-rose-500/30 px-2 py-0.5 rounded-full font-bold">已被老師移除</span>';
+            } else if (histMatch && histMatch.reason === 'duration_exceeded') {
+              statusBadge = '<span class="text-[10px] bg-amber-500/20 text-amber-300 border border-amber-500/30 px-2 py-0.5 rounded-full font-bold">超過時長限制</span>';
+            } else if (histMatch && histMatch.reason === 'error') {
+              statusBadge = '<span class="text-[10px] bg-amber-500/20 text-amber-300 border border-amber-500/30 px-2 py-0.5 rounded-full font-bold">影片無法嵌入</span>';
+            }
           }
         }
 
@@ -563,18 +607,43 @@
     // 雲端連線狀態
     sync.on('connection_status', (status) => {
       if (status.connected) {
-        connPill.textContent = '雲端連線正常';
+        connPill.textContent = (fb && fb.isReady) ? '雙核心連線正常' : '雲端連線正常';
         connPill.className = 'text-[10px] font-semibold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 px-1.5 py-0.2 rounded-full';
       } else {
-        connPill.textContent = '重新連線中...';
+        connPill.textContent = (fb && fb.isReady) ? '備援連線中 (Firebase)' : '重新連線中...';
         connPill.className = 'text-[10px] font-semibold bg-amber-500/20 text-amber-400 border border-amber-500/30 px-1.5 py-0.2 rounded-full';
       }
     });
 
-    // 收到大螢幕推播的最新狀態
-    sync.on('state_update', (data) => {
-      currentQueue = data.queue || [];
+    // 統一處理來自 MQTT 或 Firebase 的房間狀態更新（以 updatedAt 防止舊資料蓋新資料）
+    function handleRoomStateUpdate(data) {
+      if (!data) return;
+      const incomingUpdatedAt = data.updatedAt || 0;
+      if (incomingUpdatedAt && lastSyncedUpdatedAt && incomingUpdatedAt < lastSyncedUpdatedAt) {
+        return;
+      }
+      if (incomingUpdatedAt) lastSyncedUpdatedAt = incomingUpdatedAt;
+
+      currentQueue = Array.isArray(data.queue) ? data.queue : [];
       currentNowPlaying = data.currentSong || null;
+      pendingApprovalSongs = Array.isArray(data.pendingApproval) ? data.pendingApproval : [];
+      recentRoomHistory = Array.isArray(data.history) ? data.history : [];
+
+      // 同步更新本地歷史中尚未解析完整標題的曲名
+      let historyChanged = false;
+      myHistory.forEach(item => {
+        const match = currentQueue.find(q => q.id === item.id)
+          || (currentNowPlaying && currentNowPlaying.id === item.id ? currentNowPlaying : null);
+        if (match && match.title && match.title !== item.title) {
+          item.title = match.title;
+          item.author = match.author || item.author;
+          historyChanged = true;
+        }
+      });
+      if (historyChanged) {
+        try { localStorage.setItem('jukebox_my_history', JSON.stringify(myHistory)); } catch(e) {}
+      }
+
       if (currentNowPlaying) {
         miniNowPlaying.classList.remove('hidden');
         miniTitle.textContent = currentNowPlaying.title;
@@ -583,7 +652,18 @@
       }
       renderQueue();
       renderMySongs();
-    });
+    }
+
+    // 雙核心訂閱：MQTT 即時廣播 + Firebase 即時監聽（即使大螢幕關機或 MQTT 被校網阻擋也能看到最新歌單）
+    sync.on('state_update', handleRoomStateUpdate);
+    if (fb && fb.isReady) {
+      fb.watchRoomState(handleRoomStateUpdate);
+      fb.watchPendingList((list) => {
+        pendingCloudSongs = list || [];
+        renderQueue();
+        renderMySongs();
+      });
+    }
   </script>
 </body>
 </html>

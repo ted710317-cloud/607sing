@@ -364,7 +364,13 @@
       `).join('');
     }
 
-    sync.on('state_update', (data) => {
+    let lastAdminUpdatedAt = 0;
+    function handleAdminStateUpdate(data) {
+      if (!data) return;
+      const incomingAt = data.updatedAt || 0;
+      if (incomingAt && lastAdminUpdatedAt && incomingAt < lastAdminUpdatedAt) return;
+      if (incomingAt) lastAdminUpdatedAt = incomingAt;
+
       if (data.currentSong) {
         adminCurrentThumb.src = data.currentSong.thumbnail;
         adminCurrentTitle.textContent = data.currentSong.title;
@@ -391,7 +397,12 @@
       }
 
       renderPending(data.pendingApproval);
-    });
+    }
+
+    sync.on('state_update', handleAdminStateUpdate);
+    if (fb && fb.isReady) {
+      fb.watchRoomState(handleAdminStateUpdate);
+    }
 
     // === Firebase 雲端排行榜與黑名單管理 ===
     const topSongsList = document.getElementById('top-songs-list');

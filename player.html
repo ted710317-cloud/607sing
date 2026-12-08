@@ -252,9 +252,14 @@
       <!-- 快速清空按鈕（老師用） -->
       <div class="pt-3 border-t border-slate-800 flex items-center justify-between text-xs text-slate-400">
         <span>💡 點擊 ▶ 立即播歌，❌ 可剔除</span>
-        <button id="btn-quick-clear" class="text-slate-400 hover:text-red-400 transition-colors">
-          清空佇列
-        </button>
+        <div class="flex items-center gap-3 shrink-0">
+          <button id="btn-show-history" class="text-indigo-400 hover:text-indigo-300 transition-colors flex items-center gap-1" title="檢視已播畢或誤刪歌曲並可一鍵救回">
+            <i class="fa-solid fa-clock-rotate-left"></i> 歷史/救回
+          </button>
+          <button id="btn-quick-clear" class="text-slate-400 hover:text-red-400 transition-colors">
+            清空佇列
+          </button>
+        </div>
       </div>
     </div>
 
@@ -360,6 +365,21 @@
     </div>
   </div>
 
+  <!-- 最近歷史紀錄與誤刪救回彈窗 -->
+  <div id="history-modal" class="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-md hidden items-center justify-center p-4">
+    <div class="relative bg-slate-900/95 border border-slate-700 rounded-3xl p-6 max-w-lg w-full shadow-2xl flex flex-col max-h-[80vh]">
+      <button id="btn-close-history-modal" class="absolute top-4 right-4 w-9 h-9 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white flex items-center justify-center transition border border-slate-700">
+        <i class="fa-solid fa-xmark text-lg"></i>
+      </button>
+      <div class="flex items-center gap-2 mb-1">
+        <i class="fa-solid fa-clock-rotate-left text-indigo-400 text-lg"></i>
+        <h3 class="text-lg font-extrabold text-white">最近播放與移除紀錄（可一鍵救回）</h3>
+      </div>
+      <p class="text-xs text-slate-400 mb-4">若不小心按到下一首、剔除歌曲或剛播完想重聽，可直接點擊「放回待播」。</p>
+      <div id="history-modal-list" class="flex-1 overflow-y-auto space-y-2 pr-1"></div>
+    </div>
+  </div>
+
   <!-- 載入 YouTube IFrame Player API -->
   <script src="https://www.youtube.com/iframe_api"></script>
 
@@ -375,47 +395,133 @@
 
     // 本機狀態持久化恢復
     const STORAGE_KEY = `jukebox_host_state_${roomParam}`;
+    const hostId = 'host_' + Date.now() + '_' + Math.random().toString(36).substring(2, 6);
     let savedState = null;
     try {
       savedState = JSON.parse(localStorage.getItem(STORAGE_KEY));
     } catch(e) {}
 
-    // 當前播放歌曲在啟動時預設為 null，避免舊狀態鎖死自動連播機制
-    let currentSong = null;
-    let queue = savedState ? (savedState.queue || []) : [];
-    let history = savedState ? (savedState.history || []) : [];
-    let pendingApproval = savedState ? (savedState.pendingApproval || []) : [];
+    function normalizeList(val) {
+      if (Array.isArray(val)) return val.filter(Boolean);
+      if (val && typeof val === 'object') return Object.values(val).filter(Boolean);
+      return [];
+    }
+
+    let currentSong = savedState ? (savedState.currentSong || null) : null;
+    let restoredCurrentSongOnBoot = Boolean(currentSong);
+    let queue = savedState ? normalizeList(savedState.queue) : [];
+    let history = savedState ? normalizeList(savedState.history) : [];
+    let pendingApproval = savedState ? normalizeList(savedState.pendingApproval) : [];
     let settings = savedState ? { ...sync.state.settings, ...savedState.settings } : sync.state.settings;
     settings.autoPlayNext = Boolean(settings.autoPlayNext);
 
-    // 嘗試從 Firebase 雲端資料庫恢復最新狀態 (跨裝置/換電腦開大螢幕無縫接續)
-    if (fb.isReady) {
-      fb.loadRoomStateOnce().then(cloudState => {
-        if (cloudState && cloudState.updatedAt && (!savedState || cloudState.updatedAt > (savedState.updatedAt || 0))) {
-          console.log('[Firebase] 成功從雲端資料庫恢復班級點歌狀態！');
-          if (Array.isArray(cloudState.queue)) queue = cloudState.queue;
-          if (cloudState.settings) {
-            settings = { ...settings, ...cloudState.settings };
-            settings.autoPlayNext = Boolean(settings.autoPlayNext);
-          }
-          updateAutoPlayUI();
-          renderQueue();
-          updateIdleScreen();
-          saveAndBroadcast();
-        }
-      });
+    let localStateUpdatedAt = savedState ? (savedState.updatedAt || 0) : 0;
+    let isCloudHydrated = !fb.isReady; // 若無 Firebase 則立即視為就緒
+    let pendingSaveAfterHydration = false;
+    let lastSavePromise = Promise.resolve(true);
+    let lastSkipTimestamp = 0;
 
-      // 監聽離線暫存點播 (當學生在大螢幕未開啟時點的歌，大螢幕開機時自動匯入)
-      fb.watchPendingRequests((offlineReq, ack) => {
-        console.log('[Firebase] 收到離線暫存點歌，匯入處理中:', offlineReq.title);
-        handleSingleClientRequest({
-          action: 'request_song',
-          reqId: 'offline_' + Date.now() + '_' + Math.random().toString(36).substr(2, 4),
-          clientId: offlineReq.clientId || 'offline_client',
-          payload: offlineReq
+    // 將雲端或遠端主機狀態套用至目前大螢幕（防止舊分頁或空狀態覆蓋清單）
+    function applyRemoteState(remoteState, options = {}) {
+      if (!remoteState) return;
+      queue = normalizeList(remoteState.queue);
+      pendingApproval = normalizeList(remoteState.pendingApproval);
+      const remoteHistory = normalizeList(remoteState.history);
+      if (remoteHistory.length > history.length) {
+        history = remoteHistory;
+      }
+      if (remoteState.settings) {
+        settings = { ...settings, ...remoteState.settings };
+        settings.autoPlayNext = Boolean(settings.autoPlayNext);
+      }
+      if (!options.preserveCurrentIfPlaying || !currentSong) {
+        currentSong = remoteState.currentSong || null;
+        restoredCurrentSongOnBoot = Boolean(currentSong);
+        if (currentSong) {
+          currentSongTitle.textContent = currentSong.title || '準備播放';
+          currentSongAuthor.textContent = currentSong.author || 'YouTube 創作者';
+          requesterTag.textContent = currentSong.requester ? `來自 ${currentSong.requester} 的點播` : '來自 同學 的點播';
+          requesterNote.textContent = currentSong.note ? `「${currentSong.note}」` : '「祝全班下課愉快，天天開開心心！」';
+          if (isPlayerReady && player && typeof player.cueVideoById === 'function' && !isPlaying) {
+            loadSongIntoPlayer(currentSong, true);
+          }
+        }
+      }
+      if (remoteState.updatedAt) {
+        localStateUpdatedAt = remoteState.updatedAt;
+      }
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify({
+          hostId,
+          currentSong,
+          isPlaying,
+          queue,
+          history: history.slice(-20),
+          pendingApproval,
+          settings,
+          updatedAt: localStateUpdatedAt
+        }));
+      } catch (e) {}
+
+      updateAutoPlayUI();
+      renderQueue();
+      updateIdleScreen();
+    }
+
+    // 啟動階段循序從 Firebase 恢復狀態，待完成後才開始匯入離線暫存點播，徹底消除競態條件
+    async function hydrateCloudState() {
+      if (fb.isReady) {
+        const cloudState = await Promise.race([
+          fb.loadRoomStateOnce(),
+          new Promise(resolve => setTimeout(() => resolve(null), 2500))
+        ]);
+
+        if (cloudState && cloudState.updatedAt && (!savedState || cloudState.updatedAt >= localStateUpdatedAt)) {
+          console.log('[Firebase] 成功從雲端資料庫恢復班級點歌狀態！');
+          applyRemoteState(cloudState);
+        }
+      }
+
+      isCloudHydrated = true;
+
+      if (fb.isReady) {
+        // 先完成狀態恢復，再啟動離線點歌匯入監聽（確保不覆蓋新點歌曲）
+        fb.watchPendingRequests((offlineReq, ack) => {
+          console.log('[Firebase] 收到離線暫存點歌，匯入處理中:', offlineReq.title);
+          handleSingleClientRequest({
+            action: 'request_song',
+            reqId: 'offline_' + Date.now() + '_' + Math.random().toString(36).substr(2, 4),
+            clientId: offlineReq.clientId || 'offline_client',
+            payload: offlineReq
+          });
+          // 確保已寫入 Firebase state 後才刪除 pending_requests 暫存節點
+          Promise.race([
+            lastSavePromise,
+            new Promise(resolve => setTimeout(resolve, 1500))
+          ]).then(() => {
+            if (ack) ack();
+          });
         });
-        if (ack) ack();
-      });
+
+        // 監聽其他大螢幕分頁或裝置的更新，避免多開互蓋
+        fb.watchRoomState((remoteState) => {
+          if (remoteState && remoteState.hostId !== hostId && remoteState.updatedAt > localStateUpdatedAt) {
+            console.log('[Firebase] 偵測到其他大螢幕同步更新狀態，自動對齊清單');
+            applyRemoteState(remoteState, { preserveCurrentIfPlaying: isPlaying });
+            broadcastHeartbeat();
+          }
+        });
+      }
+
+      // 處理啟動期間暫存於記憶體的點歌請求
+      processIncomingQueue();
+
+      if (pendingSaveAfterHydration) {
+        pendingSaveAfterHydration = false;
+        saveAndBroadcast();
+      } else {
+        broadcastHeartbeat();
+      }
     }
 
     // 黑名單快取
@@ -472,6 +578,10 @@
     const autoplayModeLabel = document.getElementById('autoplay-mode-label');
     const btnFullscreen = document.getElementById('btn-fullscreen');
     const btnQuickClear = document.getElementById('btn-quick-clear');
+    const btnShowHistory = document.getElementById('btn-show-history');
+    const historyModal = document.getElementById('history-modal');
+    const btnCloseHistoryModal = document.getElementById('btn-close-history-modal');
+    const historyModalList = document.getElementById('history-modal-list');
 
     // 格式化時間 (秒 -> mm:ss)
     function formatTime(seconds) {
@@ -589,24 +699,48 @@
       });
     }
 
-    // 儲存狀態至 LocalStorage、MQTT 廣播並同步至 Firebase 雲端資料庫
-    function saveAndBroadcast() {
-      const stateToBroadcast = {
+    // 僅廣播目前狀態給線上用戶，不更動 updatedAt 亦不覆寫 Firebase（避免心跳覆蓋新資料）
+    function broadcastHeartbeat() {
+      if (!isCloudHydrated) return;
+      const statePayload = {
+        hostId,
         currentSong,
         isPlaying,
         queue,
         history: history.slice(-20),
         pendingApproval,
         settings,
-        updatedAt: Date.now()
+        updatedAt: localStateUpdatedAt || Date.now()
+      };
+      sync.publishState(statePayload);
+    }
+
+    // 儲存狀態至 LocalStorage、MQTT 廣播並同步至 Firebase 雲端資料庫
+    function saveAndBroadcast() {
+      if (!isCloudHydrated) {
+        pendingSaveAfterHydration = true;
+        return Promise.resolve(false);
+      }
+      localStateUpdatedAt = Date.now();
+      const stateToBroadcast = {
+        hostId,
+        currentSong,
+        isPlaying,
+        queue,
+        history: history.slice(-20),
+        pendingApproval,
+        settings,
+        updatedAt: localStateUpdatedAt
       };
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(stateToBroadcast));
       } catch(e) {}
       sync.publishState(stateToBroadcast);
       if (fb && fb.isReady) {
-        fb.saveRoomState(stateToBroadcast);
+        lastSavePromise = fb.saveRoomState(stateToBroadcast);
+        return lastSavePromise;
       }
+      return Promise.resolve(true);
     }
 
     // 更新手動 / 自動連播模式 UI
@@ -831,10 +965,11 @@
       } catch (e) {}
 
       if (currentSong) {
-        loadSongIntoPlayer(currentSong);
+        loadSongIntoPlayer(currentSong, restoredCurrentSongOnBoot && !settings.autoPlayNext);
+        restoredCurrentSongOnBoot = false;
       } else if (shouldAutoPlayWhenReady || (settings.autoPlayNext && queue.length > 0)) {
         shouldAutoPlayWhenReady = false;
-        playNextSong();
+        playNextSong(true);
       } else {
         updateIdleScreen();
       }
@@ -869,7 +1004,28 @@
           const duration = player.getDuration();
           if (settings.maxDuration > 0 && duration > settings.maxDuration) {
             console.warn('時長超過上限，自動跳過');
-            triggerErrorSkip(0, 'duration_exceeded');
+            try { player.pauseVideo(); } catch (err) {}
+            const maxMins = Math.round(settings.maxDuration / 60);
+            errorTitle.textContent = '影片長度超過班級上限';
+            errorDesc.textContent = `這支影片長達 ${formatTime(duration)}，超過老師設定的 ${maxMins} 分鐘上限，將不予播放。`;
+            errorAlert.classList.remove('hidden');
+
+            let count = 3;
+            const getMsg = (c) => settings.autoPlayNext
+              ? `將在 ${c} 秒後自動切換至下一首...`
+              : `將在 ${c} 秒後關閉提示（手動模式不自動播下一首）...`;
+            countdownText.textContent = getMsg(count);
+            if (skipTimer) clearInterval(skipTimer);
+            skipTimer = setInterval(() => {
+              count--;
+              if (count > 0) {
+                countdownText.textContent = getMsg(count);
+              } else {
+                clearInterval(skipTimer);
+                errorAlert.classList.add('hidden');
+                triggerErrorSkip(0, 'duration_exceeded');
+              }
+            }, 1000);
             return;
           }
         } catch (e) {}
@@ -877,8 +1033,8 @@
         startProgressTimer();
         saveAndBroadcast();
       } else if (event.data === YT.PlayerState.CUED || event.data === 5) {
-        // 影片載入完成且確定有指定播放歌曲時，觸發播放
-        if (currentSong && player && typeof player.playVideo === 'function') {
+        // 影片載入完成且確定有指定播放歌曲時，觸發播放（若為重新整理恢復之待命歌曲則維持暫停待機）
+        if (currentSong && !restoredCurrentSongOnBoot && player && typeof player.playVideo === 'function') {
           player.playVideo();
           schedulePlayPrompt();
         }
@@ -941,23 +1097,31 @@
         currentSong = null; // 避免重複推入 history
       }
       if (settings.autoPlayNext) {
-        playNextSong();
+        playNextSong(true);
       } else {
         enterIdleState();
       }
     }
 
-    function playNextSong() {
+    function playNextSong(force = false) {
+      const now = Date.now();
+      if (!force && now - lastSkipTimestamp < 650) {
+        // 防止連點或觸控彈跳造成連跳多首歌曲
+        return;
+      }
+      lastSkipTimestamp = now;
+
       hidePlayPrompt();
       if (skipTimer) clearInterval(skipTimer);
       if (currentSong) {
-        history.push({ ...currentSong, finishedAt: Date.now() });
+        history.push({ ...currentSong, reason: 'played', finishedAt: Date.now() });
         if (fb && fb.isReady) {
           fb.recordSongPlay(currentSong);
         }
       }
 
       if (queue.length > 0) {
+        restoredCurrentSongOnBoot = false;
         currentSong = queue.shift();
         loadSongIntoPlayer(currentSong);
         renderQueue();
@@ -1000,7 +1164,7 @@
       }
     }
 
-    function loadSongIntoPlayer(song) {
+    function loadSongIntoPlayer(song, cueOnly = false) {
       if (!song) return;
       currentSongTitle.textContent = song.title;
       currentSongAuthor.textContent = song.author || 'YouTube 創作者';
@@ -1009,15 +1173,20 @@
       idleScreen.classList.add('hidden');
       errorAlert.classList.add('hidden');
 
-      if (isPlayerReady && player && typeof player.loadVideoById === 'function') {
-        player.loadVideoById({
-          videoId: song.videoId,
-          startSeconds: 0
-        });
-        player.playVideo();
-        schedulePlayPrompt();
+      if (isPlayerReady && player) {
+        if (cueOnly && typeof player.cueVideoById === 'function') {
+          player.cueVideoById({ videoId: song.videoId, startSeconds: 0 });
+        } else if (typeof player.loadVideoById === 'function') {
+          restoredCurrentSongOnBoot = false;
+          player.loadVideoById({
+            videoId: song.videoId,
+            startSeconds: 0
+          });
+          player.playVideo();
+          schedulePlayPrompt();
+        }
       } else {
-        shouldAutoPlayWhenReady = true;
+        shouldAutoPlayWhenReady = !cueOnly;
       }
     }
 
@@ -1083,17 +1252,104 @@
     window.removeSongFromQueue = function(songId) {
       const idx = queue.findIndex(s => s.id === songId);
       if (idx !== -1) {
-        queue.splice(idx, 1);
+        const [removed] = queue.splice(idx, 1);
+        history.push({ ...removed, reason: 'removed', finishedAt: Date.now() });
         renderQueue();
         saveAndBroadcast();
       }
     };
 
-    // 監聽雲端即時事件
+    // 歷史紀錄與誤刪救回功能
+    window.restoreSongFromHistory = function(historyIdx) {
+      const target = history[historyIdx];
+      if (!target) return;
+      const alreadyInQueue = queue.some(s => s.videoId === target.videoId);
+      const isCurrent = currentSong && currentSong.videoId === target.videoId;
+      if (alreadyInQueue || isCurrent) {
+        alert('這首歌已經在播放清單或正在播放中囉！');
+        return;
+      }
+      const restored = {
+        ...target,
+        id: 'song_' + Date.now() + '_' + Math.random().toString(36).substr(2, 5),
+        addedAt: Date.now()
+      };
+      delete restored.finishedAt;
+      delete restored.reason;
+      delete restored.error;
+      queue.push(restored);
+      sortQueue();
+      renderQueue();
+      saveAndBroadcast();
+      renderHistoryModal();
+    };
+
+    function renderHistoryModal() {
+      if (!historyModalList) return;
+      if (!history || history.length === 0) {
+        historyModalList.innerHTML = '<div class="text-center py-8 text-slate-500 text-xs">目前尚無播放或移除紀錄</div>';
+        return;
+      }
+      const reasonBadge = (r) => {
+        if (r === 'removed' || r === 'cleared') return '<span class="text-[10px] bg-rose-500/20 text-rose-300 px-2 py-0.5 rounded-full">被移除</span>';
+        if (r === 'duration_exceeded') return '<span class="text-[10px] bg-amber-500/20 text-amber-300 px-2 py-0.5 rounded-full">超時未播</span>';
+        if (r === 'error' || r === 'manual_skip') return '<span class="text-[10px] bg-amber-500/20 text-amber-300 px-2 py-0.5 rounded-full">播放異常</span>';
+        return '<span class="text-[10px] bg-slate-800 text-slate-400 px-2 py-0.5 rounded-full">已播畢</span>';
+      };
+      historyModalList.innerHTML = history.map((song, idx) => ({ song, idx })).reverse().map(({ song, idx }) => `
+        <div class="flex items-center gap-3 p-2.5 rounded-2xl bg-slate-950/70 border border-slate-800">
+          <img src="${song.thumbnail || ''}" class="w-14 h-10 object-cover rounded-lg border border-slate-800 shrink-0" />
+          <div class="flex-1 min-w-0">
+            <div class="text-xs font-bold text-white truncate">${song.title}</div>
+            <div class="flex items-center gap-2 mt-1">
+              <span class="text-[10px] text-pink-300">👤 ${song.requester || '同學'}</span>
+              ${reasonBadge(song.reason)}
+            </div>
+          </div>
+          <button onclick="restoreSongFromHistory(${idx})" class="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold shrink-0 transition">
+            放回待播
+          </button>
+        </div>
+      `).join('');
+    }
+
+    if (btnShowHistory) {
+      btnShowHistory.addEventListener('click', () => {
+        renderHistoryModal();
+        historyModal.classList.remove('hidden');
+        historyModal.classList.add('flex');
+      });
+    }
+    if (btnCloseHistoryModal) {
+      btnCloseHistoryModal.addEventListener('click', () => {
+        historyModal.classList.add('hidden');
+        historyModal.classList.remove('flex');
+      });
+    }
+    if (historyModal) {
+      historyModal.addEventListener('click', (e) => {
+        if (e.target === historyModal) {
+          historyModal.classList.add('hidden');
+          historyModal.classList.remove('flex');
+        }
+      });
+    }
+
+    // 監聽雲端即時事件（重連前先檢查 Firebase 是否有更新資料，嚴禁盲目覆蓋）
     sync.on('connection_status', (status) => {
       if (status.connected) {
         statusText.textContent = (fb && fb.isReady) ? '雲端雙核心已連線' : '雲端已連線';
-        saveAndBroadcast();
+        if (!isCloudHydrated) return;
+        if (fb && fb.isReady) {
+          fb.loadRoomStateOnce().then(cloudState => {
+            if (cloudState && cloudState.updatedAt > localStateUpdatedAt) {
+              applyRemoteState(cloudState, { preserveCurrentIfPlaying: isPlaying });
+            }
+            broadcastHeartbeat();
+          });
+        } else {
+          broadcastHeartbeat();
+        }
       } else {
         statusText.textContent = '重連中...';
       }
@@ -1109,7 +1365,7 @@
     });
 
     function processIncomingQueue() {
-      if (isProcessingIncoming) return;
+      if (!isCloudHydrated || isProcessingIncoming) return;
       isProcessingIncoming = true;
       try {
         while (incomingQueue.length > 0) {
@@ -1125,17 +1381,33 @@
       const { action, reqId, clientId, payload } = req;
 
       if (action === 'ping') {
-        saveAndBroadcast();
+        broadcastHeartbeat();
         return;
       }
 
       if (action === 'request_song') {
-        const { url, seat, nickname, note, duration, title, author, thumbnail } = payload;
+        const { id: incomingId, url, seat, nickname, note, duration, title, author, thumbnail } = payload;
         const videoId = YTUtils.extractVideoId(url);
 
         if (!videoId) {
           sync.sendResponse(clientId, { reqId, success: false, message: '無法識別此 YouTube 網址' });
           return;
+        }
+
+        // 若同一筆點歌（相同 song.id）已透過 MQTT 或 Firebase 匯入過，直接回傳成功，避免重複處理
+        if (incomingId) {
+          const dupSong = queue.find(s => s.id === incomingId)
+            || pendingApproval.find(s => s.id === incomingId)
+            || (currentSong && currentSong.id === incomingId ? currentSong : null);
+          if (dupSong) {
+            sync.sendResponse(clientId, {
+              reqId,
+              success: true,
+              message: `點歌成功！《${dupSong.title}》已排入播放清單`,
+              song: dupSong
+            });
+            return;
+          }
         }
 
         // 檢查雲端禁播黑名單
@@ -1166,14 +1438,14 @@
           return;
         }
 
-        // 立即建立歌曲物件（絕不因網路請求阻礙學生端回應）
+        // 立即建立歌曲物件（保留學生端產生的 song.id 確保狀態對齊，絕不因網路請求阻礙回應）
         let songTitle = (title && title !== '歌曲名稱') ? title.trim() : `點播歌曲 (${videoId})`;
         let songAuthor = (author && author !== '創作者') ? author.trim() : 'YouTube';
         let songThumbnail = thumbnail || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
         const studentIdentifier = (seat ? `座號 ${seat}` : (nickname || '匿名同學')).trim();
 
         const newSong = {
-          id: 'song_' + Date.now() + '_' + Math.random().toString(36).substr(2, 5),
+          id: incomingId || ('song_' + Date.now() + '_' + Math.random().toString(36).substr(2, 5)),
           videoId,
           title: songTitle,
           author: songAuthor,
@@ -1328,6 +1600,9 @@
         }
 
         case 'clear_queue':
+          if (queue.length > 0) {
+            queue.forEach(s => history.push({ ...s, reason: 'cleared', finishedAt: Date.now() }));
+          }
           queue = [];
           renderQueue();
           saveAndBroadcast();
@@ -1393,23 +1668,27 @@
       }
     });
 
-    // 快速清空佇列
+    // 快速清空佇列（清空前記錄至歷史以便誤刪救回）
     btnQuickClear.addEventListener('click', () => {
       if (confirm('確定要清空所有待播歌曲嗎？')) {
+        if (queue.length > 0) {
+          queue.forEach(s => history.push({ ...s, reason: 'cleared', finishedAt: Date.now() }));
+        }
         queue = [];
         renderQueue();
         saveAndBroadcast();
       }
     });
 
-    // 鍵盤快捷鍵
+    // 鍵盤快捷鍵（防長按連發造成誤跳多首，並移除右方向鍵避免操作影片快轉時誤切歌）
     document.addEventListener('keydown', (e) => {
       if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+      if (e.repeat) return;
 
       if (e.code === 'Space') {
         e.preventDefault();
         btnTogglePlay.click();
-      } else if (e.code === 'KeyN' || e.code === 'ArrowRight') {
+      } else if (e.code === 'KeyN') {
         e.preventDefault();
         btnSkipSong.click();
       } else if (e.code === 'KeyM') {
@@ -1420,13 +1699,17 @@
         toggleQrModal();
       } else if (e.code === 'Escape') {
         closeQrModal();
+        if (historyModal) {
+          historyModal.classList.add('hidden');
+          historyModal.classList.remove('flex');
+        }
       } else if (e.code === 'KeyF') {
         e.preventDefault();
         btnFullscreen.click();
       }
     });
 
-    // 初始渲染
+    // 初始渲染並啟動雲端狀態循序恢復
     updateAutoPlayUI();
     renderQueue();
     updateIdleScreen();
@@ -1436,11 +1719,12 @@
       requesterTag.textContent = currentSong.requester ? `來自 ${currentSong.requester} 的點播` : '來自 同學 的點播';
       requesterNote.textContent = currentSong.note ? `「${currentSong.note}」` : '「祝全班下課愉快，天天開開心心！」';
     }
+    hydrateCloudState();
 
-    // 定期 15 秒心跳廣播，保持雲端連線活躍
+    // 定期 15 秒僅發送 MQTT 心跳廣播，不更動時間戳亦不覆寫 Firebase 雲端資料
     setInterval(() => {
       if (sync.isConnected) {
-        saveAndBroadcast();
+        broadcastHeartbeat();
       }
     }, 15000);
   </script>
